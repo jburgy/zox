@@ -2,26 +2,28 @@ const std = @import("std");
 const testing = std.testing;
 const evaluate = @import("evaluate.zig").evaluate;
 
-const stdout = std.io.getStdOut().writer();
-const stderr = std.io.getStdErr().writer();
-
-pub fn main() !u8 {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer std.debug.assert(gpa.deinit() == .ok);
     const allocator = gpa.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+    // Unbuffered, so output is not lost if the interpreter crashes.
+    var stdout_writer = std.Io.File.stdout().writer(io, &.{});
+    const stdout = &stdout_writer.interface;
 
     if (args.len < 2) {
         std.debug.print("Usage: ./your_program.sh <filename>\n", .{});
         std.process.exit(1);
     }
 
-    const file_contents = try std.fs.cwd().readFileAlloc(
-        allocator,
+    const file_contents = try std.Io.Dir.cwd().readFileAlloc(
+        io,
         args[1],
-        std.math.maxInt(usize),
+        allocator,
+        .unlimited,
     );
     defer allocator.free(file_contents);
 
@@ -29,7 +31,7 @@ pub fn main() !u8 {
     if (file_contents.len == 0) return status;
 
     if (evaluate(allocator, file_contents, stdout)) |value| {
-        try stdout.print("{any}", .{value});
+        try stdout.print("{f}", .{value});
     } else |err| {
         status = 70;
         switch (err) {
@@ -54,7 +56,8 @@ test "recursion" {
         \\fib(19);
     ;
 
-    try testing.expect(switch (try evaluate(testing.allocator, source, stdout)) {
+    var stdout = std.Io.Writer.Discarding.init(&.{});
+    try testing.expect(switch (try evaluate(testing.allocator, source, &stdout.writer)) {
         .number => |num| num == 4181,
         else => false,
     });

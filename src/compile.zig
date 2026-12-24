@@ -32,8 +32,9 @@ const Compiler = struct {
     enclosing: ?*Compiler = null,
     tokens: []const Token,
     nodes: []const Node,
-    locals: std.ArrayListUnmanaged(u32),
-    upvalues: std.AutoArrayHashMap(u32, i8),
+    allocator: Allocator,
+    locals: std.ArrayList(u32),
+    upvalues: std.array_hash_map.Auto(u32, i8),
     code: Code,
 
     pub fn init(
@@ -47,15 +48,20 @@ const Compiler = struct {
             .enclosing = enclosing,
             .tokens = tokens,
             .nodes = nodes,
-            .locals = std.ArrayListUnmanaged(u32).initBuffer(locals),
-            .upvalues = std.AutoArrayHashMap(u32, i8).init(allocator),
-            .code = Code.init(allocator),
+            .allocator = allocator,
+            .locals = std.ArrayList(u32).initBuffer(locals),
+            .upvalues = .empty,
+            .code = .empty,
         };
     }
 
     pub fn deinit(self: *Compiler) void {
-        self.upvalues.deinit();
-        self.code.deinit();
+        self.upvalues.deinit(self.allocator);
+        self.code.deinit(self.allocator);
+    }
+
+    fn writeInt(self: *Compiler, comptime T: type, int: T, endian: std.builtin.Endian) !void {
+        mem.writeInt(T, try self.code.addManyAsArray(self.allocator, @sizeOf(T)), int, endian);
     }
 
     inline fn comeFrom(self: Compiler, offset: usize) void {
@@ -77,7 +83,7 @@ const Compiler = struct {
 
     fn addUpvalue(self: *Compiler, token: u24, index: i8) ?u8 {
         const count: u8 = @intCast(self.upvalues.count());
-        return if (self.upvalues.putNoClobber(token, index)) |_| count else |_| null;
+        return if (self.upvalues.putNoClobber(self.allocator, token, index)) |_| count else |_| null;
     }
 
     fn resolveUpValue(self: *Compiler, token: u24) ?u8 {
@@ -101,18 +107,18 @@ const Compiler = struct {
                 const index = node + 1;
                 for (self.nodes[index .. index + count]) |child|
                     effect += try self.compile(child.node);
-                try self.code.append(opcode("end"));
+                try self.code.append(self.allocator, opcode("end"));
             },
             .NUMBER => {
                 const num = try std.fmt.parseFloat(value.Box, token.src);
-                try self.code.append(opcode("box"));
-                try self.code.writer().writeInt(usize, @bitCast(num), .little);
+                try self.code.append(self.allocator, opcode("box"));
+                try self.writeInt(usize, @bitCast(num), .little);
                 effect += 1;
             },
             .BANG_EQUAL, .EQUAL_EQUAL, .MINUS, .PLUS, .SLASH, .STAR, .LESS, .LESS_EQUAL, .GREATER, .GREATER_EQUAL => {
                 if (count == 1) { // -x ⇒ 0 - x
-                    try self.code.append(opcode("box"));
-                    try self.code.writer().writeInt(usize, @bitCast(value.box(0.0)), .little);
+                    try self.code.append(self.allocator, opcode("box"));
+                    try self.writeInt(usize, @bitCast(value.box(0.0)), .little);
                     effect += 1;
                     effect += try self.compile(self.nodes[node + 1].node);
                 } else {
@@ -121,17 +127,17 @@ const Compiler = struct {
                     effect += try self.compile(self.nodes[node + 2].node);
                 }
                 assert(effect >= 2);
-                try self.code.append(greedy.get(token.tag).?);
+                try self.code.append(self.allocator, greedy.get(token.tag).?);
                 effect -= 1;
             },
             .AND => { // if (a) a else b
                 assert(count == 2);
                 effect += try self.compile(self.nodes[node + 1].node);
-                try self.code.append(opcode("dup"));
-                try self.code.append(opcode("jif"));
+                try self.code.append(self.allocator, opcode("dup"));
+                try self.code.append(self.allocator, opcode("jif"));
                 const offset = self.code.items.len;
-                try self.code.appendNTimes(0xAA, N); // https://ziglang.org/documentation/master/#undefined
-                try self.code.append(opcode("pop"));
+                try self.code.appendNTimes(self.allocator, 0xAA, N); // https://ziglang.org/documentation/master/#undefined
+                try self.code.append(self.allocator, opcode("pop"));
                 effect -= 1;
                 effect += try self.compile(self.nodes[node + 2].node);
                 self.comeFrom(offset);
@@ -139,12 +145,12 @@ const Compiler = struct {
             .OR => { // if (!a) a else b
                 assert(count == 2);
                 effect += try self.compile(self.nodes[node + 1].node);
-                try self.code.append(opcode("dup"));
-                try self.code.append(opcode("not"));
-                try self.code.append(opcode("jif"));
+                try self.code.append(self.allocator, opcode("dup"));
+                try self.code.append(self.allocator, opcode("not"));
+                try self.code.append(self.allocator, opcode("jif"));
                 const offset = self.code.items.len;
-                try self.code.appendNTimes(0xAA, N);
-                try self.code.append(opcode("pop"));
+                try self.code.appendNTimes(self.allocator, 0xAA, N);
+                try self.code.append(self.allocator, opcode("pop"));
                 effect -= 1;
                 effect += try self.compile(self.nodes[node + 2].node);
                 self.comeFrom(offset);
@@ -153,8 +159,8 @@ const Compiler = struct {
                 if (count > 1) {
                     effect += try self.compile(self.nodes[node + 2].node);
                 } else {
-                    try self.code.append(opcode("box"));
-                    try self.code.writer().writeInt(usize, @bitCast(value.box({})), .little);
+                    try self.code.append(self.allocator, opcode("box"));
+                    try self.writeInt(usize, @bitCast(value.box({})), .little);
                     effect += 1;
                 }
                 // https://discord.com/channels/605571803288698900/1333444838691180554
@@ -164,13 +170,13 @@ const Compiler = struct {
                 const name = self.nodes[self.nodes[node + 1].node].head.token;
                 if (self.resolveLocal(name)) |index| {
                     effect += try self.compile(self.nodes[node + 2].node);
-                    try self.code.append(opcode("set"));
-                    try self.code.append(index);
+                    try self.code.append(self.allocator, opcode("set"));
+                    try self.code.append(self.allocator, index);
                     effect -= 1;
                 } else if (self.resolveUpValue(name)) |index| {
                     effect += try self.compile(self.nodes[node + 2].node);
-                    try self.code.append(opcode("seu"));
-                    try self.code.append(index);
+                    try self.code.append(self.allocator, opcode("seu"));
+                    try self.code.append(self.allocator, index);
                     effect -= 1;
                 } else {
                     std.debug.print("use of undeclared identifier '{s}'.", .{self.tokens[name].src});
@@ -180,12 +186,12 @@ const Compiler = struct {
             .IDENTIFIER => {
                 const name = self.nodes[node].head.token;
                 if (self.resolveLocal(name)) |index| {
-                    try self.code.append(opcode("get"));
-                    try self.code.append(index);
+                    try self.code.append(self.allocator, opcode("get"));
+                    try self.code.append(self.allocator, index);
                     effect += 1;
                 } else if (self.resolveUpValue(name)) |index| {
-                    try self.code.append(opcode("geu"));
-                    try self.code.append(index);
+                    try self.code.append(self.allocator, opcode("geu"));
+                    try self.code.append(self.allocator, index);
                     effect += 1;
                 } else {
                     std.debug.print("use of undeclared identifier '{s}'.", .{token.src});
@@ -195,15 +201,15 @@ const Compiler = struct {
             .IF => {
                 assert(count == 2 or count == 3);
                 effect += try self.compile(self.nodes[node + 1].node);
-                try self.code.append(opcode("jif"));
+                try self.code.append(self.allocator, opcode("jif"));
                 const offset = self.code.items.len;
-                try self.code.appendNTimes(0xAA, N);
+                try self.code.appendNTimes(self.allocator, 0xAA, N);
                 effect -= 1;
                 effect += try self.compile(self.nodes[node + 2].node);
                 if (count == 3) {
-                    try self.code.append(opcode("jmp"));
+                    try self.code.append(self.allocator, opcode("jmp"));
                     const other = self.code.items.len;
-                    try self.code.appendNTimes(0xAA, N);
+                    try self.code.appendNTimes(self.allocator, 0xAA, N);
                     effect -= 1;
                     self.comeFrom(offset);
                     effect += try self.compile(self.nodes[node + 3].node);
@@ -216,13 +222,13 @@ const Compiler = struct {
                 assert(count == 2);
                 const start = math.cast(i32, self.code.items.len).?;
                 effect += try self.compile(self.nodes[node + 1].node);
-                try self.code.append(opcode("jif"));
+                try self.code.append(self.allocator, opcode("jif"));
                 const offset = self.code.items.len;
-                try self.code.appendNTimes(0xAA, N);
+                try self.code.appendNTimes(self.allocator, 0xAA, N);
                 effect -= 1;
                 effect += try self.compile(self.nodes[node + 2].node);
-                try self.code.append(opcode("jmp"));
-                try self.code.writer().writeInt(
+                try self.code.append(self.allocator, opcode("jmp"));
+                try self.writeInt(
                     i32,
                     start - math.cast(i32, self.code.items.len + N).?,
                     .little,
@@ -234,16 +240,16 @@ const Compiler = struct {
                 effect += try self.compile(self.nodes[node + 1].node);
                 const start = math.cast(i32, self.code.items.len).?;
                 effect += try self.compile(self.nodes[node + 2].node);
-                try self.code.append(opcode("jif"));
+                try self.code.append(self.allocator, opcode("jif"));
                 const offset = self.code.items.len;
-                try self.code.appendNTimes(0xAA, N);
+                try self.code.appendNTimes(self.allocator, 0xAA, N);
                 effect -= 1;
                 effect += try self.compile(self.nodes[node + 3].node);
                 const n = try self.compile(self.nodes[node + 4].node);
-                try self.code.appendNTimes(opcode("pop"), @abs(n));
+                try self.code.appendNTimes(self.allocator, opcode("pop"), @abs(n));
                 effect -= n;
-                try self.code.append(opcode("jmp"));
-                try self.code.writer().writeInt(
+                try self.code.append(self.allocator, opcode("jmp"));
+                try self.writeInt(
                     i32,
                     start - math.cast(i32, self.code.items.len + N).?,
                     .little,
@@ -257,43 +263,43 @@ const Compiler = struct {
                     effect += try self.compile(child.node);
                 const n = self.locals.items.len - depth;
                 for (0..n) |_| _ = self.locals.pop();
-                try self.code.appendNTimes(opcode("pop"), n);
+                try self.code.appendNTimes(self.allocator, opcode("pop"), n);
                 effect -= @intCast(n);
             },
             .FUN => {
                 assert(count >= 2);
                 self.locals.appendAssumeCapacity(self.nodes[node + 1].node);
                 var locals: [std.math.maxInt(u8)]u32 = undefined;
-                var child = Compiler.init(self, self.code.allocator, self.tokens, self.nodes, &locals);
+                var child = Compiler.init(self, self.allocator, self.tokens, self.nodes, &locals);
                 defer child.deinit();
                 for (child.nodes[node + 1 .. node + count]) |name|
                     child.locals.appendAssumeCapacity(name.head.token);
                 _ = try child.compile(self.nodes[node + count].node);
-                try child.code.append(opcode("ret"));
+                try child.code.append(child.allocator, opcode("ret"));
                 // skip over function body and install function address in parent scope
                 effect += 1;
                 const n = child.upvalues.count();
-                try self.code.append(opcode("fun"));
-                try self.code.appendNTimes(0xAA, N);
+                try self.code.append(self.allocator, opcode("fun"));
+                try self.code.appendNTimes(self.allocator, 0xAA, N);
                 mem.writeInt(
                     i32,
                     self.code.items[self.code.items.len - N ..][0..N],
                     math.cast(i32, child.code.items.len + 2 + n).?,
                     .little,
                 );
-                try self.code.append(opcode("env"));
-                try self.code.append(@intCast(n));
+                try self.code.append(self.allocator, opcode("env"));
+                try self.code.append(self.allocator, @intCast(n));
                 for (child.upvalues.values()) |val|
-                    try self.code.append(@bitCast(val));
-                try self.code.appendSlice(child.code.items);
+                    try self.code.append(self.allocator, @bitCast(val));
+                try self.code.appendSlice(self.allocator, child.code.items);
             },
             .RIGHT_PAREN => {
                 const index = node + 1;
                 for (self.nodes[index .. index + count]) |child|
                     effect += try self.compile(child.node);
                 assert(effect == count);
-                try self.code.append(opcode("call"));
-                try self.code.append(@truncate(count));
+                try self.code.append(self.allocator, opcode("call"));
+                try self.code.append(self.allocator, @truncate(count));
                 effect -= 1;
             },
             else => unreachable,
@@ -334,10 +340,10 @@ pub fn execute(allocator: Allocator, source: []const u8) !value.Box {
     const tokens = try tokenize.tokens(allocator, source);
     defer allocator.free(tokens);
 
-    var nodes = parse.Nodes.init(allocator);
-    defer nodes.deinit();
+    var nodes: parse.Nodes = .empty;
+    defer nodes.deinit(allocator);
 
-    const state = try parse.statements(&nodes, tokens, 0);
+    const state = try parse.statements(allocator, &nodes, tokens, 0);
     std.debug.assert(state.token == tokens.len - 1);
     const root = state.node.node;
     std.debug.assert(root + 1 + nodes.items[root].head.count == nodes.items.len);

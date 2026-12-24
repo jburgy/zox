@@ -1,8 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 
-const Stream = std.io.FixedBufferStream([]const u8);
-const Reader = Stream.Reader;
+const Reader = std.Io.Reader;
 
 pub const Token = struct {
     tag: Tag,
@@ -79,18 +78,11 @@ pub const Token = struct {
         return std.mem.count(u8, src[0..len], "\n") + 1;
     }
 
-    pub fn format(
-        self: Token,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+    pub fn format(self: Token, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self.tag) {
             .STRING => try writer.print("{s} {s} {s}\n", .{ @tagName(self.tag), self.src, self.src[1 .. self.src.len - 1] }),
             .NUMBER => {
-                const value = try std.fmt.parseFloat(f64, self.src);
+                const value = std.fmt.parseFloat(f64, self.src) catch return error.WriteFailed;
                 var precision: ?usize = 1;
                 if (std.mem.indexOfScalar(u8, self.src, '.')) |index| {
                     if (std.mem.allEqual(u8, self.src[index + 1 ..], '0') == false)
@@ -118,15 +110,14 @@ const State = enum {
     invalid,
 };
 
-fn next(stream: *Stream) ?Token {
-    var start = stream.pos;
-    var reader = stream.reader();
+fn next(reader: *Reader) ?Token {
+    var start = reader.seek;
     const tag: Token.Tag = tag: {
         state: switch (State.start) {
-            .start => switch (reader.readByte() catch 0) {
+            .start => switch (reader.takeByte() catch 0) {
                 0 => return null,
                 ' ', '\n', '\t', '\r' => {
-                    start = stream.pos;
+                    start = reader.seek;
                     continue :state .start;
                 },
                 '(' => break :tag .LEFT_PAREN,
@@ -149,90 +140,90 @@ fn next(stream: *Stream) ?Token {
                 'A'...'Z', '_', 'a'...'z' => continue :state .identifier,
                 else => break :tag .INVALID,
             },
-            .equal => switch (reader.readByte() catch 0) {
+            .equal => switch (reader.takeByte() catch 0) {
                 '=' => break :tag .EQUAL_EQUAL,
                 else => {
-                    stream.pos -= 1;
+                    reader.seek -= 1;
                     break :tag .EQUAL;
                 },
             },
-            .bang => switch (reader.readByte() catch 0) {
+            .bang => switch (reader.takeByte() catch 0) {
                 '=' => break :tag .BANG_EQUAL,
                 else => {
-                    stream.pos -= 1;
+                    reader.seek -= 1;
                     break :tag .BANG;
                 },
             },
-            .less => switch (reader.readByte() catch 0) {
+            .less => switch (reader.takeByte() catch 0) {
                 '=' => break :tag .LESS_EQUAL,
                 else => {
-                    stream.pos -= 1;
+                    reader.seek -= 1;
                     break :tag .LESS;
                 },
             },
-            .greater => switch (reader.readByte() catch 0) {
+            .greater => switch (reader.takeByte() catch 0) {
                 '=' => break :tag .GREATER_EQUAL,
                 else => {
-                    stream.pos -= 1;
+                    reader.seek -= 1;
                     break :tag .GREATER;
                 },
             },
-            .slash => switch (reader.readByte() catch 0) {
+            .slash => switch (reader.takeByte() catch 0) {
                 '/' => continue :state .comment,
                 else => {
-                    stream.pos -= 1;
+                    reader.seek -= 1;
                     break :tag .SLASH;
                 },
             },
             .comment => {
-                start = stream.pos;
-                switch (reader.readByte() catch 0) {
+                start = reader.seek;
+                switch (reader.takeByte() catch 0) {
                     0 => return null,
                     '\n' => continue :state .start,
                     else => continue :state .comment,
                 }
             },
-            .string => switch (reader.readByte() catch 0) {
+            .string => switch (reader.takeByte() catch 0) {
                 0 => break :tag .INVALID,
                 '"' => break :tag .STRING,
                 else => continue :state .string,
             },
-            .number => switch (reader.readByte() catch 0) {
+            .number => switch (reader.takeByte() catch 0) {
                 0 => break :tag .NUMBER,
                 '0'...'9' => continue :state .number,
                 '.' => continue :state .fractional_number,
                 else => {
-                    stream.pos -= 1;
+                    reader.seek -= 1;
                     break :tag .NUMBER;
                 },
             },
-            .fractional_number => switch (reader.readByte() catch 0) {
+            .fractional_number => switch (reader.takeByte() catch 0) {
                 0 => break :tag .NUMBER,
                 '0'...'9' => continue :state .fractional_number,
                 else => {
-                    stream.pos -= 1;
+                    reader.seek -= 1;
                     break :tag .NUMBER;
                 },
             },
-            .identifier => switch (reader.readByte() catch 0) {
+            .identifier => switch (reader.takeByte() catch 0) {
                 '0'...'9', 'A'...'Z', '_', 'a'...'z' => continue :state .identifier,
                 else => |c| {
-                    stream.pos -= @min(c, 1);
-                    break :tag Token.maybeReserved(stream.buffer[start..stream.pos]);
+                    reader.seek -= @min(c, 1);
+                    break :tag Token.maybeReserved(reader.buffer[start..reader.seek]);
                 },
             },
             else => break :tag .INVALID,
         }
     };
-    return .{ .tag = tag, .src = stream.buffer[start..stream.pos] };
+    return .{ .tag = tag, .src = reader.buffer[start..reader.seek] };
 }
 
 pub fn tokens(allocator: std.mem.Allocator, buffer: []const u8) std.mem.Allocator.Error![]const Token {
-    var stream = std.io.fixedBufferStream(buffer);
-    var result = try std.ArrayListUnmanaged(Token).initCapacity(allocator, 4);
+    var reader: Reader = .fixed(buffer);
+    var result = try std.ArrayList(Token).initCapacity(allocator, 4);
     defer result.deinit(allocator);
 
-    while (next(&stream)) |token|
+    while (next(&reader)) |token|
         try result.append(allocator, token);
     try result.append(allocator, .{ .tag = .EOF, .src = buffer[buffer.len..] });
     return result.toOwnedSlice(allocator);

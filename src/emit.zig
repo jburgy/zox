@@ -4,7 +4,7 @@ const testing = std.testing;
 const tokenize = @import("tokenize.zig");
 const parse = @import("parse.zig");
 
-pub fn emit(tokens: []const tokenize.Token, nodes: []const parse.Node, node: usize, writer: anytype) !void {
+pub fn emit(tokens: []const tokenize.Token, nodes: []const parse.Node, node: usize, writer: *std.Io.Writer) !void {
     const token = tokens[nodes[node].head.token];
     const slice = switch (token.tag) {
         .EOF => "prog",
@@ -103,18 +103,18 @@ test emit {
     const tokens = try tokenize.tokens(allocator, buffer);
     defer allocator.free(tokens);
 
-    var nodes = parse.Nodes.init(allocator);
-    defer nodes.deinit();
+    var nodes: parse.Nodes = .empty;
+    defer nodes.deinit(allocator);
 
-    const state = try parse.statements(&nodes, tokens, 0);
+    const state = try parse.statements(allocator, &nodes, tokens, 0);
     std.debug.assert(tokens[state.token].tag == .EOF);
     const root = state.node.node;
     std.debug.assert(root + 1 + nodes.items[root].head.count == nodes.items.len);
 
-    var actual = try std.ArrayListUnmanaged(u8).initCapacity(allocator, 512);
-    defer actual.deinit(allocator);
+    var actual = try std.Io.Writer.Allocating.initCapacity(allocator, 512);
+    defer actual.deinit();
 
-    try emit(tokens, nodes.items, root, actual.writer(allocator));
+    try emit(tokens, nodes.items, root, &actual.writer);
 
     const expected =
         \\(prog
@@ -144,5 +144,5 @@ test emit {
         \\(apply acc2 4.0))
     ;
 
-    try testing.expectEqualStrings(expected, actual.items);
+    try testing.expectEqualStrings(expected, actual.written());
 }

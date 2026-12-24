@@ -32,14 +32,14 @@ fn wrap(comptime function: anytype) Value {
     const Args = std.meta.ArgsTuple(Function);
 
     const function_info = @typeInfo(Function).@"fn";
-    const params = function_info.params;
+    const params = function_info.param_types;
     const return_info = @typeInfo(function_info.return_type.?);
 
     return .{ .native = struct {
         fn call(args: []const Value) Value {
             const argt: Args = undefined;
             inline for (params, args, argt) |param, s, *t| {
-                t.* = switch (param.type) {
+                t.* = switch (param) {
                     .int, .float => s.number,
                     else => unreachable,
                 };
@@ -70,10 +70,42 @@ const Value = union(ValueType) {
             .number => |x| x != 0.0,
         };
     }
+
+    /// Reproduces the output of `{any}` from Zig 0.14, which this interpreter relies on.
+    pub fn format(value: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{s}{{ .{t} = ", .{ @typeName(@This()), value });
+        switch (value) {
+            .nil => try writer.writeAll("void"),
+            .bool => |b| try writer.print("{}", .{b}),
+            .string => |str| {
+                try writer.writeAll("{ ");
+                for (str, 0..) |c, i| {
+                    try writer.print("{d}", .{c});
+                    if (i != str.len - 1) try writer.writeAll(", ");
+                }
+                try writer.writeAll(" }");
+            },
+            .number => |x| try writer.print("{e}", .{x}),
+            .native => |f| try writer.print("{s}@{x}", .{ @typeName(@typeInfo(@TypeOf(f)).pointer.child), @intFromPtr(f) }),
+            .function => |f| try writer.print("{s}{{ .nodes = {{ ... }}, .first = {s}@{x} }}", .{ @typeName(@TypeOf(f)), @typeName(ValueMaps.Node), @intFromPtr(f.first) }),
+        }
+        try writer.writeAll(" }");
+    }
 };
 
+/// Native `clock()`: natives receive no context, so read the clock through the process-wide `Io`.
+fn timestamp() i64 {
+    return std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).toSeconds();
+}
+
 const ValueMap = std.StringHashMap(Value);
-const ValueMaps = std.SinglyLinkedList(ValueMap);
+const ValueMaps = std.SinglyLinkedList;
+const Scope = struct { node: ValueMaps.Node = .{}, data: ValueMap };
+
+fn scopeData(node: *ValueMaps.Node) *ValueMap {
+    const scope: *Scope = @fieldParentPtr("node", node);
+    return &scope.data;
+}
 
 pub fn Evaluator(comptime WriterType: anytype) type {
     return struct {
@@ -102,17 +134,17 @@ pub fn Evaluator(comptime WriterType: anytype) type {
         }
 
         pub fn createEnv(self: Self) !ValueMaps {
-            var globals = try self.createScope();
-            try globals.data.put("clock", wrap(std.time.timestamp));
+            const globals = try self.createScope();
+            try scopeData(globals).put("clock", wrap(timestamp));
             var env = ValueMaps{};
             env.prepend(globals);
             return env;
         }
 
         fn createScope(self: Self) !*ValueMaps.Node {
-            var node = try self.allocator.create(ValueMaps.Node);
-            node.data = ValueMap.init(self.allocator);
-            return node;
+            const scope = try self.allocator.create(Scope);
+            scope.* = .{ .data = ValueMap.init(self.allocator) };
+            return &scope.node;
         }
 
         inline fn exists(list: ValueMaps, node: *ValueMaps.Node) bool {
@@ -122,7 +154,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
         }
 
         pub fn destroyScope(self: Self, node: *ValueMaps.Node) void {
-            var scope = node.data;
+            var scope = scopeData(node).*;
             if (if (scope.fetchRemove("")) |kv| switch (kv.value) {
                 .function => |f| f.first == node,
                 else => false,
@@ -147,7 +179,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
             }
             while (scopes.popFirst()) |n| self.destroyScope(n);
             scope.clearAndFree();
-            self.allocator.destroy(node);
+            self.allocator.destroy(@as(*Scope, @fieldParentPtr("node", node)));
         }
 
         pub fn evaluate(self: Self, node: usize, env: *ValueMaps) EvaluationError!Value {
@@ -156,7 +188,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
             const slice = token.src;
             return switch (token.tag) {
                 .FALSE => .{ .bool = false },
-                .NIL => .{ .nil = void{} },
+                .NIL => .{ .nil = {} },
                 .TRUE => .{ .bool = true },
                 .STRING => .{ .string = slice[1 .. slice.len - 1] },
                 .NUMBER => .{ .number = try std.fmt.parseFloat(f64, slice) },
@@ -276,7 +308,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                     const value = try self.evaluate(nodes[node + 1].node, env);
                     switch (value) {
                         .function => |func| self.writer.print("<fn {s}>", .{self.tokens[func.nodes[0].head.token].src}) catch {},
-                        else => self.writer.print("{any}\n", .{value}) catch {},
+                        else => self.writer.print("{f}\n", .{value}) catch {},
                     }
                 } },
                 .SEMICOLON => .{ .nil = {} },
@@ -289,7 +321,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                     break :blk value;
                 },
                 .VAR => .{ .nil = {
-                    try env.first.?.data.put(
+                    try scopeData(env.first.?).put(
                         self.tokens[nodes[node + 1].node].src,
                         switch (nodes[node].head.count) {
                             2 => try self.evaluate(nodes[node + 2].node, env),
@@ -300,7 +332,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                 .IDENTIFIER => blk: {
                     var it = env.first;
                     while (it) |n| : (it = n.next) {
-                        const scope = n.data;
+                        const scope = scopeData(n).*;
                         if (scope.get(slice)) |value| {
                             break :blk value;
                         } else continue;
@@ -316,7 +348,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                     const key = lhs.src;
                     var it = env.first;
                     while (it) |n| : (it = n.next) {
-                        var scope = n.data;
+                        var scope = scopeData(n).*;
                         const gop = try scope.getOrPut(key);
                         if (gop.found_existing) {
                             const val = try self.evaluate(nodes[node + 2].node, env);
@@ -339,7 +371,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                         break :blk res;
                     } else |err| {
                         switch (err) {
-                            error.EarlyExit => try env.first.?.next.?.data.put("", scope.data.get("").?),
+                            error.EarlyExit => try scopeData(env.first.?.next.?).put("", scopeData(scope).get("").?),
                             else => {},
                         }
                         break :blk err;
@@ -393,12 +425,12 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                             func_env.prepend(scope);
                             defer _ = func_env.popFirst();
                             for (func.nodes[1..args.len], args[1..]) |param, arg| {
-                                try scope.data.put(self.tokens[param.head.token].src, arg);
+                                try scopeData(scope).put(self.tokens[param.head.token].src, arg);
                             }
                             if (self.evaluate(func.nodes[args.len].node, &func_env)) |value| {
                                 break :blk value;
                             } else |err| break :blk switch (err) {
-                                error.EarlyExit => scope.data.get("").?,
+                                error.EarlyExit => scopeData(scope).get("").?,
                                 else => err,
                             };
                         },
@@ -412,13 +444,13 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                     const first = env.first.?;
                     const index = node + 1;
                     const count = nodes[node].head.count;
-                    try first.data.put(
+                    try scopeData(first).put(
                         self.tokens[nodes[index].head.token].src,
                         .{ .function = .{ .nodes = nodes[index .. index + count], .first = first } },
                     );
                 } },
                 .RETURN => blk: {
-                    try env.first.?.data.put("", switch (nodes[node].head.count) {
+                    try scopeData(env.first.?).put("", switch (nodes[node].head.count) {
                         0 => .{ .nil = {} },
                         else => try self.evaluate(nodes[node + 1].node, env),
                     });
@@ -434,10 +466,10 @@ pub fn evaluate(allocator: Allocator, source: []const u8, writer: anytype) !Valu
     const tokens = try tokenize.tokens(allocator, source);
     defer allocator.free(tokens);
 
-    var nodes = parse.Nodes.init(allocator);
-    defer nodes.deinit();
+    var nodes: parse.Nodes = .empty;
+    defer nodes.deinit(allocator);
 
-    const state = try parse.statements(&nodes, tokens, 0);
+    const state = try parse.statements(allocator, &nodes, tokens, 0);
     std.debug.assert(state.token == tokens.len - 1);
     const root = state.node.node;
     std.debug.assert(root + 1 + nodes.items[root].head.count == nodes.items.len);
@@ -456,11 +488,10 @@ pub fn evaluate(allocator: Allocator, source: []const u8, writer: anytype) !Valu
 }
 
 fn helper(allocator: Allocator, source: []const u8) !Value {
-    const Buffer = std.ArrayListUnmanaged(u8);
-    var stdout = try Buffer.initCapacity(allocator, 16);
-    defer stdout.deinit(allocator);
+    var stdout = try std.Io.Writer.Allocating.initCapacity(allocator, 16);
+    defer stdout.deinit();
 
-    return evaluate(allocator, source, stdout.writer(allocator));
+    return evaluate(allocator, source, &stdout.writer);
 }
 
 test evaluate {
@@ -471,13 +502,13 @@ test evaluate {
         .{ .source = "1 + 1", .expected = .{ .number = 2 } },
         .{ .source = "1 + 2 * 3", .expected = .{ .number = 7 } },
         .{ .source = "2 < 3", .expected = .{ .bool = true } },
-        .{ .source = 
+        .{ .source =
         \\ "foo" < "bar"
         , .expected = .{ .bool = false } },
         .{ .source = "var a = 1; a", .expected = .{ .number = 1 } },
         .{ .source = "var a; a = 1; a", .expected = .{ .number = 1 } },
         .{ .source = "var a = 0; a = 1; a", .expected = .{ .number = 1 } },
-        .{ .source = 
+        .{ .source =
         \\ {
         \\   fun sumTo(n) {
         \\     var sum = 0;

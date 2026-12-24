@@ -16,9 +16,11 @@ const test_targets = [_]std.Target.Query{
 pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{
         .name = "main",
-        .root_source_file = b.path("src/main.zig"),
-        .target = b.standardTargetOptions(.{}),
-        .optimize = b.standardOptimizeOption(.{}),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = b.standardTargetOptions(.{}),
+            .optimize = b.standardOptimizeOption(.{}),
+        }),
     });
 
     // This declares intent for the executable to be installed into the
@@ -39,15 +41,17 @@ pub fn build(b: *std.Build) void {
 
     // This allows the user to pass arguments to the application in the build
     // command itself, like this: `zig build run -- arg1 arg2 etc`
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const test_step = b.step("test", "Run unit tests");
 
     const unit_tests = b.addTest(.{
-        .root_source_file = b.path("src/compile.zig"),
-        .target = b.resolveTargetQuery(.{}),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/compile.zig"),
+            .target = b.resolveTargetQuery(.{}),
+        }),
+        // execute.zig relies on `@call(.always_tail, ...)`, which the self-hosted backend lacks.
+        .use_llvm = true,
     });
 
     const run_unit_tests = b.addRunArtifact(unit_tests);

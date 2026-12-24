@@ -18,7 +18,7 @@ const Tag = enum(u3) {
 const shift = math.floatMantissaBits(Box) - @bitSizeOf(Tag);
 
 fn intFromTag(comptime t: Tag) usize {
-    return @as(usize, @bitCast(math.inf(Box))) | (@as(usize, @intFromEnum(t)) << shift);
+    return @as(usize, @bitCast(math.inf(Box))) | (@as(usize, @backingInt(t)) << shift);
 }
 
 test intFromTag {
@@ -35,7 +35,7 @@ fn tagFromInt(u: usize) Tag {
     return if (math.isFinite(@as(Box, @bitCast(u))))
         .number
     else
-        @enumFromInt((u >> shift) & 0o7);
+        @fromBackingInt(@intCast((u >> shift) & 0o7));
 }
 
 test tagFromInt {
@@ -65,8 +65,8 @@ fn payload(x: anytype) usize {
 }
 
 test tag {
-    inline for (meta.fields(Tag)) |f| {
-        const t = @field(Tag, f.name);
+    inline for (@typeInfo(Tag).@"enum".field_names) |name| {
+        const t = @field(Tag, name);
         const x: Box = @bitCast(intFromTag(t));
         try expect(t == .number or math.isNan(x));
         try expectEqual(t, tag(x));

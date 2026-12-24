@@ -16,9 +16,9 @@ pub const Node = packed union {
 };
 const State = struct { token: u24, node: Node };
 pub const Nodes = std.ArrayList(Node);
-const Args = std.ArrayListUnmanaged(Node);
-const MaxArgs = std.math.maxInt(std.meta.FieldType(std.meta.FieldType(Node, .head), .count));
-const Matcher = fn (*Nodes, []const Token, u24) ParseError!State;
+const Args = std.ArrayList(Node);
+const MaxArgs = std.math.maxInt(@FieldType(@FieldType(Node, "head"), "count"));
+const Matcher = fn (Allocator, *Nodes, []const Token, u24) ParseError!State;
 
 fn head(token: u24, count: u8) Node {
     return .{ .head = .{ .token = token, .count = count } };
@@ -28,14 +28,14 @@ fn ref(node: u32) Node {
     return .{ .node = node };
 }
 
-fn appendNode(nodes: *Nodes, token: u24, args: []const Node) Allocator.Error!Node {
+fn appendNode(allocator: Allocator, nodes: *Nodes, token: u24, args: []const Node) Allocator.Error!Node {
     const node = Node{ .node = @truncate(nodes.items.len) };
-    try nodes.append(head(token, @truncate(args.len)));
-    try nodes.appendSlice(args);
+    try nodes.append(allocator, head(token, @truncate(args.len)));
+    try nodes.appendSlice(allocator, args);
     return node;
 }
 
-pub fn statements(nodes: *Nodes, tokens: []const Token, start: u24) ParseError!State {
+pub fn statements(allocator: Allocator, nodes: *Nodes, tokens: []const Token, start: u24) ParseError!State {
     var token = start;
     var buffer: [MaxArgs]Node = undefined;
     var args = Args.initBuffer(buffer[0..]);
@@ -44,7 +44,7 @@ pub fn statements(nodes: *Nodes, tokens: []const Token, start: u24) ParseError!S
         switch (tokens[token].tag) {
             .RIGHT_BRACE, .EOF => break,
             else => {
-                const state = try statement(nodes, tokens, token);
+                const state = try statement(allocator, nodes, tokens, token);
                 args.appendAssumeCapacity(state.node);
                 token = state.token + @intFromBool(tokens[state.token].tag == .SEMICOLON);
             },
@@ -52,17 +52,17 @@ pub fn statements(nodes: *Nodes, tokens: []const Token, start: u24) ParseError!S
     }
     return .{
         .token = token,
-        .node = try appendNode(nodes, token, args.items),
+        .node = try appendNode(allocator, nodes, token, args.items),
     };
 }
 
-fn statement(nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
+fn statement(allocator: Allocator, nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
     return switch (tokens[token].tag) {
         .PRINT => blk: {
-            const next = try expression(nodes, tokens, token + 1);
+            const next = try expression(allocator, nodes, tokens, token + 1);
             break :blk .{
                 .token = next.token,
-                .node = try appendNode(nodes, token, &.{next.node}),
+                .node = try appendNode(allocator, nodes, token, &.{next.node}),
             };
         },
         .VAR => blk: {
@@ -72,17 +72,17 @@ fn statement(nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State 
             if (tokens[token + 2].tag == .SEMICOLON)
                 break :blk .{
                     .token = token + 2,
-                    .node = try appendNode(nodes, token, &.{head(token + 1, 0)}),
+                    .node = try appendNode(allocator, nodes, token, &.{head(token + 1, 0)}),
                 };
 
-            const next = try expression(nodes, tokens, token + 3);
+            const next = try expression(allocator, nodes, tokens, token + 3);
             break :blk .{
                 .token = next.token,
-                .node = try appendNode(nodes, token, &.{ head(token + 1, 0), next.node }),
+                .node = try appendNode(allocator, nodes, token, &.{ head(token + 1, 0), next.node }),
             };
         },
         .LEFT_BRACE => blk: {
-            const next = try statements(nodes, tokens, token + 1);
+            const next = try statements(allocator, nodes, tokens, token + 1);
             break :blk if (tokens[next.token].tag != .RIGHT_BRACE)
                 error.UnexpectedToken
             else
@@ -91,34 +91,34 @@ fn statement(nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State 
         .IF => blk: {
             if (tokens[token + 1].tag != .LEFT_PAREN)
                 break :blk error.UnexpectedToken;
-            const cond = try expression(nodes, tokens, token + 2);
+            const cond = try expression(allocator, nodes, tokens, token + 2);
             if (tokens[cond.token].tag != .RIGHT_PAREN)
                 break :blk error.UnexpectedToken;
 
-            const body = try statement(nodes, tokens, cond.token + 1);
+            const body = try statement(allocator, nodes, tokens, cond.token + 1);
             if (tokens[body.token].tag == .ELSE) {
-                const tail = try statement(nodes, tokens, body.token + 1);
+                const tail = try statement(allocator, nodes, tokens, body.token + 1);
                 break :blk .{
                     .token = tail.token,
-                    .node = try appendNode(nodes, token, &.{ cond.node, body.node, tail.node }),
+                    .node = try appendNode(allocator, nodes, token, &.{ cond.node, body.node, tail.node }),
                 };
             } else {
                 break :blk .{
                     .token = body.token,
-                    .node = try appendNode(nodes, token, &.{ cond.node, body.node }),
+                    .node = try appendNode(allocator, nodes, token, &.{ cond.node, body.node }),
                 };
             }
         },
         .WHILE => blk: {
             switch (tokens[token + 1].tag) {
                 .LEFT_PAREN => {
-                    const cond = try expression(nodes, tokens, token + 2);
+                    const cond = try expression(allocator, nodes, tokens, token + 2);
                     switch (tokens[cond.token].tag) {
                         .RIGHT_PAREN => {
-                            const body = try statement(nodes, tokens, cond.token + 1);
+                            const body = try statement(allocator, nodes, tokens, cond.token + 1);
                             break :blk .{
                                 .token = body.token,
-                                .node = try appendNode(nodes, token, &.{ cond.node, body.node }),
+                                .node = try appendNode(allocator, nodes, token, &.{ cond.node, body.node }),
                             };
                         },
                         else => break :blk error.UnexpectedToken,
@@ -134,31 +134,31 @@ fn statement(nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State 
             const init: State = switch (tokens[token + 2].tag) {
                 .SEMICOLON => .{
                     .token = token + 2,
-                    .node = try appendNode(nodes, token + 2, &.{}),
+                    .node = try appendNode(allocator, nodes, token + 2, &.{}),
                 },
                 .LEFT_BRACE => break :blk error.UnexpectedToken,
-                else => try statement(nodes, tokens, token + 2),
+                else => try statement(allocator, nodes, tokens, token + 2),
             };
             if (tokens[init.token].tag != .SEMICOLON)
                 break :blk error.UnexpectedToken;
 
-            const cond = try expression(nodes, tokens, init.token + 1);
+            const cond = try expression(allocator, nodes, tokens, init.token + 1);
             if (tokens[cond.token].tag != .SEMICOLON)
                 break :blk error.UnexpectedToken;
 
             const incr = switch (tokens[cond.token + 1].tag) {
                 .RIGHT_PAREN => State{
                     .token = cond.token + 1,
-                    .node = try appendNode(nodes, cond.token, &.{}),
+                    .node = try appendNode(allocator, nodes, cond.token, &.{}),
                 },
-                else => try expression(nodes, tokens, cond.token + 1),
+                else => try expression(allocator, nodes, tokens, cond.token + 1),
             };
             if (tokens[incr.token].tag != .RIGHT_PAREN)
                 break :blk error.UnexpectedToken;
-            const body = try statement(nodes, tokens, incr.token + 1);
+            const body = try statement(allocator, nodes, tokens, incr.token + 1);
             break :blk .{
                 .token = body.token,
-                .node = try appendNode(nodes, token, &.{ init.node, cond.node, body.node, incr.node }),
+                .node = try appendNode(allocator, nodes, token, &.{ init.node, cond.node, body.node, incr.node }),
             };
         },
         .FUN => blk: {
@@ -192,25 +192,25 @@ fn statement(nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State 
             if (tokens[index + 1].tag != .LEFT_BRACE)
                 break :blk error.UnexpectedToken;
 
-            const body = try statement(nodes, tokens, index + 1);
+            const body = try statement(allocator, nodes, tokens, index + 1);
             args.appendAssumeCapacity(body.node);
 
             break :blk .{
                 .token = body.token,
-                .node = try appendNode(nodes, token, args.items),
+                .node = try appendNode(allocator, nodes, token, args.items),
             };
         },
         .RETURN => blk: {
             if (tokens[token + 1].tag == .SEMICOLON)
-                break :blk .{ .token = token + 1, .node = try appendNode(nodes, token, &.{}) };
+                break :blk .{ .token = token + 1, .node = try appendNode(allocator, nodes, token, &.{}) };
 
-            const result = try expression(nodes, tokens, token + 1);
+            const result = try expression(allocator, nodes, tokens, token + 1);
             break :blk .{
                 .token = result.token,
-                .node = try appendNode(nodes, token, &.{result.node}),
+                .node = try appendNode(allocator, nodes, token, &.{result.node}),
             };
         },
-        else => try expression(nodes, tokens, token),
+        else => try expression(allocator, nodes, tokens, token),
     };
 }
 
@@ -223,13 +223,13 @@ const factor = repeat(unary, &.{ .STAR, .SLASH });
 /// match child ([tags] child)*
 fn repeat(comptime child: Matcher, comptime tags: []const Token.Tag) Matcher {
     return struct {
-        pub fn match(nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
-            var result = try child(nodes, tokens, token);
+        pub fn match(allocator: Allocator, nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
+            var result = try child(allocator, nodes, tokens, token);
             while (inline for (tags) |tag| {
                 if (tokens[result.token].tag == tag) break true;
             } else false) {
-                const next = try child(nodes, tokens, result.token + 1);
-                result.node = try appendNode(nodes, result.token, &.{ result.node, next.node });
+                const next = try child(allocator, nodes, tokens, result.token + 1);
+                result.node = try appendNode(allocator, nodes, result.token, &.{ result.node, next.node });
                 result.token = next.token;
             }
             return result;
@@ -237,49 +237,49 @@ fn repeat(comptime child: Matcher, comptime tags: []const Token.Tag) Matcher {
     }.match;
 }
 
-fn unary(nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
+fn unary(allocator: Allocator, nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
     return switch (tokens[token].tag) {
         .BANG, .MINUS => blk: {
-            const next = try unary(nodes, tokens, token + 1);
-            const node = try appendNode(nodes, token, &.{next.node});
+            const next = try unary(allocator, nodes, tokens, token + 1);
+            const node = try appendNode(allocator, nodes, token, &.{next.node});
             break :blk .{ .token = next.token, .node = node };
         },
-        else => try call(nodes, tokens, token),
+        else => try call(allocator, nodes, tokens, token),
     };
 }
 
-fn call(nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
-    var result = try primary(nodes, tokens, token);
+fn call(allocator: Allocator, nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
+    var result = try primary(allocator, nodes, tokens, token);
     while (tokens[result.token].tag == .LEFT_PAREN)
-        result = try finishCall(nodes, tokens, result);
+        result = try finishCall(allocator, nodes, tokens, result);
     return result;
 }
 
-fn finishCall(nodes: *Nodes, tokens: []const Token, func: State) ParseError!State {
+fn finishCall(allocator: Allocator, nodes: *Nodes, tokens: []const Token, func: State) ParseError!State {
     var index = func.token + 1;
     var buffer: [MaxArgs]Node = undefined;
     var args = Args.initBuffer(buffer[0..]);
 
     args.appendAssumeCapacity(func.node);
     while (tokens[index].tag != .RIGHT_PAREN) {
-        const state = try expression(nodes, tokens, index);
+        const state = try expression(allocator, nodes, tokens, index);
         args.appendAssumeCapacity(state.node);
         index = state.token + @intFromBool(tokens[state.token].tag == .COMMA);
     }
     return .{
         .token = index + 1,
-        .node = try appendNode(nodes, index, args.items),
+        .node = try appendNode(allocator, nodes, index, args.items),
     };
 }
 
-fn primary(nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
+fn primary(allocator: Allocator, nodes: *Nodes, tokens: []const Token, token: u24) ParseError!State {
     return switch (tokens[token].tag) {
         .NIL, .FALSE, .TRUE, .NUMBER, .STRING, .IDENTIFIER => .{
             .token = token + 1,
-            .node = try appendNode(nodes, token, &.{}),
+            .node = try appendNode(allocator, nodes, token, &.{}),
         },
         .LEFT_PAREN => blk: {
-            const state = try expression(nodes, tokens, token + 1);
+            const state = try expression(allocator, nodes, tokens, token + 1);
             break :blk switch (tokens[state.token].tag) {
                 .RIGHT_PAREN => .{ .token = state.token + 1, .node = state.node },
                 else => error.UnexpectedToken,
@@ -293,15 +293,15 @@ fn helper(allocator: Allocator, buffer: []const u8) ![]const Node {
     const tokens = try tokenize.tokens(allocator, buffer);
     defer allocator.free(tokens);
 
-    var nodes = Nodes.init(allocator);
-    defer nodes.deinit();
+    var nodes: Nodes = .empty;
+    defer nodes.deinit(allocator);
 
-    const state = try statements(&nodes, tokens, 0);
+    const state = try statements(allocator, &nodes, tokens, 0);
     std.debug.assert(tokens[state.token].tag == .EOF);
     const root = state.node.node;
     std.debug.assert(root + 1 + nodes.items[root].head.count == nodes.items.len);
 
-    return nodes.toOwnedSlice();
+    return nodes.toOwnedSlice(allocator);
 }
 
 test statements {
