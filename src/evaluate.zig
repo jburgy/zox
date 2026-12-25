@@ -107,11 +107,88 @@ const Scope = struct {
     captured: bool = false,
 };
 
+const StringEntry = struct { buf: []u8, marked: bool = false };
+
 /// Everything which may be shared between values and so cannot be freed when a single
-/// scope ends: concatenated strings, and scopes closed over by functions.
+/// scope ends: concatenated strings, and scopes closed over by functions. Entries are
+/// reclaimed by `Evaluator.collect` once nothing reachable refers to them. Strings are
+/// keyed by address; scopes map to their mark bit.
 const Pool = struct {
-    strings: std.ArrayList([]u8) = .empty,
-    scopes: std.ArrayList(*Scope) = .empty,
+    strings: std.AutoArrayHashMapUnmanaged(usize, StringEntry) = .empty,
+    scopes: std.AutoArrayHashMapUnmanaged(*Scope, bool) = .empty,
+    /// Number of Lox function calls in progress; collecting is only safe at depth 0.
+    depth: usize = 0,
+    threshold: usize = min_threshold,
+
+    const min_threshold = 1024;
+
+    fn count(pool: Pool) usize {
+        return pool.strings.count() + pool.scopes.count();
+    }
+
+    fn deinit(pool: *Pool, allocator: Allocator) void {
+        for (pool.strings.values()) |entry| allocator.free(entry.buf);
+        pool.strings.deinit(allocator);
+        for (pool.scopes.keys()) |scope| {
+            scope.data.deinit();
+            allocator.destroy(scope);
+        }
+        pool.scopes.deinit(allocator);
+    }
+
+    fn markValue(pool: *Pool, value: Value) void {
+        switch (value) {
+            .string => |str| if (pool.strings.getPtr(@intFromPtr(str.ptr))) |entry| {
+                entry.marked = true;
+            },
+            .function => |func| pool.markChain(func.first),
+            else => {},
+        }
+    }
+
+    /// Marks every value reachable from a scope chain. Closure scopes are marked together
+    /// with all their ancestors, so reaching a marked one means the rest was visited too.
+    fn markChain(pool: *Pool, first: *ValueMaps.Node) void {
+        var it: ?*ValueMaps.Node = first;
+        while (it) |node| : (it = node.next) {
+            const scope: *Scope = @fieldParentPtr("node", node);
+            if (scope.captured) {
+                const marked = pool.scopes.getPtr(scope).?;
+                if (marked.*) return;
+                marked.* = true;
+            }
+            var values = scope.data.valueIterator();
+            while (values.next()) |value| pool.markValue(value.*);
+        }
+    }
+
+    fn sweep(pool: *Pool, allocator: Allocator) void {
+        var i: usize = 0;
+        while (i < pool.strings.count()) {
+            const entry = &pool.strings.values()[i];
+            if (entry.marked) {
+                entry.marked = false;
+                i += 1;
+            } else {
+                allocator.free(entry.buf);
+                pool.strings.swapRemoveAt(i);
+            }
+        }
+        i = 0;
+        while (i < pool.scopes.count()) {
+            const marked = &pool.scopes.values()[i];
+            if (marked.*) {
+                marked.* = false;
+                i += 1;
+            } else {
+                const scope = pool.scopes.keys()[i];
+                scope.data.deinit();
+                allocator.destroy(scope);
+                pool.scopes.swapRemoveAt(i);
+            }
+        }
+        pool.threshold = @max(min_threshold, 2 * pool.count());
+    }
 };
 
 fn scopeData(node: *ValueMaps.Node) *ValueMap {
@@ -182,9 +259,19 @@ pub fn Evaluator(comptime WriterType: anytype) type {
             while (it) |node| : (it = node.next) {
                 const scope: *Scope = @fieldParentPtr("node", node);
                 if (scope.captured) break; // its ancestors were captured along with it
-                try self.pool.scopes.append(self.allocator, scope);
+                try self.pool.scopes.put(self.allocator, scope, false);
                 scope.captured = true;
             }
+        }
+
+        /// Reclaims unreachable pool entries. Only the scope chain in `env` is a root, so
+        /// this must run where no value is held by an expression in progress: between
+        /// statements outside any function call.
+        fn maybeCollect(self: Self, env: *ValueMaps) void {
+            const pool = self.pool;
+            if (pool.depth != 0 or pool.count() < pool.threshold) return;
+            pool.markChain(env.first.?);
+            pool.sweep(self.allocator);
         }
 
         pub fn evaluate(self: Self, node: usize, env: *ValueMaps) EvaluationError!Value {
@@ -215,9 +302,10 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                     },
                     .string => |lhs| switch (try self.evaluate(nodes[node + 2].node, env)) {
                         .string => |rhs| blk: {
+                            if (lhs.len + rhs.len == 0) break :blk .{ .string = lhs };
                             const str = try self.allocator.alloc(u8, lhs.len + rhs.len);
                             errdefer self.allocator.free(str);
-                            try self.pool.strings.append(self.allocator, str);
+                            try self.pool.strings.put(self.allocator, @intFromPtr(str.ptr), .{ .buf = str });
                             @memcpy(str[0..lhs.len], lhs);
                             @memcpy(str[lhs.len..], rhs);
                             break :blk .{ .string = str };
@@ -323,8 +411,10 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                     const index = node + 1;
                     const count = nodes[node].head.count;
                     var value: Value = undefined;
-                    for (nodes[index .. index + count]) |arg|
+                    for (nodes[index .. index + count]) |arg| {
+                        self.maybeCollect(env);
                         value = try self.evaluate(arg.node, env);
+                    }
                     break :blk value;
                 },
                 .VAR => .{ .nil = {
@@ -399,13 +489,17 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                     break :blk if (!lhs.truthy()) lhs else try self.evaluate(nodes[node + 2].node, env);
                 },
                 .WHILE => .{ .nil = {
-                    while ((try self.evaluate(nodes[node + 1].node, env)).truthy()) {
+                    while (true) {
+                        self.maybeCollect(env);
+                        if (!(try self.evaluate(nodes[node + 1].node, env)).truthy()) break;
                         _ = try self.evaluate(nodes[node + 2].node, env);
                     }
                 } },
                 .FOR => .{ .nil = {
                     _ = try self.evaluate(nodes[node + 1].node, env);
-                    while ((try self.evaluate(nodes[node + 2].node, env)).truthy()) {
+                    while (true) {
+                        self.maybeCollect(env);
+                        if (!(try self.evaluate(nodes[node + 2].node, env)).truthy()) break;
                         _ = try self.evaluate(nodes[node + 3].node, env);
                         _ = try self.evaluate(nodes[node + 4].node, env);
                     }
@@ -434,6 +528,8 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                             for (func.nodes[1..args.len], args[1..]) |param, arg| {
                                 try scopeData(scope).put(self.tokens[param.head.token].src, arg);
                             }
+                            self.pool.depth += 1;
+                            defer self.pool.depth -= 1;
                             if (self.evaluate(func.nodes[args.len].node, &func_env)) |value| {
                                 break :blk value;
                             } else |err| break :blk switch (err) {
@@ -471,6 +567,12 @@ pub fn Evaluator(comptime WriterType: anytype) type {
 }
 
 pub fn evaluate(allocator: Allocator, source: []const u8, writer: anytype) !Value {
+    var pool: Pool = .{};
+    defer pool.deinit(allocator);
+    return run(allocator, source, writer, &pool);
+}
+
+fn run(allocator: Allocator, source: []const u8, writer: anytype, pool: *Pool) !Value {
     const tokens = try tokenize.tokens(allocator, source);
     defer allocator.free(tokens);
 
@@ -482,24 +584,13 @@ pub fn evaluate(allocator: Allocator, source: []const u8, writer: anytype) !Valu
     const root = state.node.node;
     std.debug.assert(root + 1 + nodes.items[root].head.count == nodes.items.len);
 
-    var pool: Pool = .{};
-    defer {
-        for (pool.strings.items) |str| allocator.free(str);
-        pool.strings.deinit(allocator);
-        for (pool.scopes.items) |scope| {
-            scope.data.deinit();
-            allocator.destroy(scope);
-        }
-        pool.scopes.deinit(allocator);
-    }
-
     const evaluator = Evaluator(@TypeOf(writer)).init(
         allocator,
         source,
         tokens,
         nodes.items,
         writer,
-        &pool,
+        pool,
     );
     var env = try evaluator.createEnv();
     defer evaluator.destroyScope(env.first.?);
@@ -518,6 +609,27 @@ pub fn freeResult(allocator: Allocator, value: Value) void {
         .string => |str| allocator.free(str),
         else => {},
     }
+}
+
+test "unreachable strings and closures are collected during the run" {
+    const allocator = std.testing.allocator;
+    var stdout = try std.Io.Writer.Allocating.initCapacity(allocator, 16);
+    defer stdout.deinit();
+
+    var pool: Pool = .{};
+    defer pool.deinit(allocator);
+    const result = try run(allocator,
+        \\ var keep = "k" + "k";
+        \\ fun make() { var n = 1; fun get() { return n; } return get; }
+        \\ var g = make();
+        \\ var s = "";
+        \\ for (var i = 0; i < 5000; i = i + 1) { s = "a" + "b"; var f = make(); }
+        \\ keep == "kk" and g() == 1
+    , &stdout.writer, &pool);
+    _ = result;
+    // Without collection this would hold about 5000 strings and 10000 scopes.
+    try std.testing.expect(pool.count() < 4 * Pool.min_threshold);
+    try std.testing.expect(pool.strings.count() >= 1);
 }
 
 fn helper(allocator: Allocator, source: []const u8) !Value {
