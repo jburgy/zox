@@ -542,6 +542,16 @@ test evaluate {
         \\ }
         \\ x
         , .expected = .{ .number = 3 } },
+        .{ .source =
+        \\ var a = 1;
+        \\ { var a = 2; }
+        \\ a
+        , .expected = .{ .number = 1 } },
+        .{ .source =
+        \\ var a = 1;
+        \\ fun f() { var a = 2; { var a = 3; } return a; }
+        \\ f() * 10 + a
+        , .expected = .{ .number = 21 } },
     };
     for (cases) |case| {
         const actual = try helper(allocator, case.source);

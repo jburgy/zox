@@ -86,7 +86,11 @@ fn statement(allocator: Allocator, nodes: *Nodes, tokens: []const Token, token: 
             break :blk if (tokens[next.token].tag != .RIGHT_BRACE)
                 error.UnexpectedToken
             else
-                .{ .token = next.token + 1, .node = next.node };
+                .{
+                    .token = next.token + 1,
+                    // headed by `{` so that the evaluator gives the block its own scope
+                    .node = try appendNode(allocator, nodes, token, &.{next.node}),
+                };
         },
         .IF => blk: {
             if (tokens[token + 1].tag != .LEFT_PAREN)
@@ -192,11 +196,14 @@ fn statement(allocator: Allocator, nodes: *Nodes, tokens: []const Token, token: 
             if (tokens[index + 1].tag != .LEFT_BRACE)
                 break :blk error.UnexpectedToken;
 
-            const body = try statement(allocator, nodes, tokens, index + 1);
+            // the call scope is the body's scope, so the body is not wrapped in a block node
+            const body = try statements(allocator, nodes, tokens, index + 2);
+            if (tokens[body.token].tag != .RIGHT_BRACE)
+                break :blk error.UnexpectedToken;
             args.appendAssumeCapacity(body.node);
 
             break :blk .{
-                .token = body.token,
+                .token = body.token + 1,
                 .node = try appendNode(allocator, nodes, token, args.items),
             };
         },

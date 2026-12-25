@@ -29,6 +29,8 @@ pub fn emit(tokens: []const tokenize.Token, nodes: []const parse.Node, node: usi
             try writer.print("{d:.[1]}", .{ value, precision });
         },
         .FALSE, .NIL, .TRUE, .IDENTIFIER, .STRING => try writer.print("{s}", .{slice}),
+        // the scope marker around a block prints as the block itself
+        .LEFT_BRACE => try emit(tokens, nodes, nodes[node + 1].node, writer),
         .VAR => {
             try writer.print("({s}{s}{s}", .{ slice, delimiter, tokens[nodes[node + 1].head.token].src });
             if (nodes[node].head.count == 2) {
