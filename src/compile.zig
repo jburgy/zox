@@ -256,6 +256,7 @@ const Compiler = struct {
                 );
                 self.comeFrom(offset);
             },
+            .LEFT_BRACE => effect += try self.compile(self.nodes[node + 1].node),
             .RIGHT_BRACE => {
                 const depth = self.locals.items.len;
                 const index = node + 1;
