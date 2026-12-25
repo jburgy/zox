@@ -346,15 +346,15 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                 .EQUAL => blk: {
                     const lhs = self.tokens[nodes[nodes[node + 1].node].head.token];
                     const key = lhs.src;
+                    const val = try self.evaluate(nodes[node + 2].node, env);
                     var it = env.first;
+                    // Look up through pointers: `getOrPut` on a copy of the map would insert
+                    // the key into every scope it visits and desynchronize the copy's size.
                     while (it) |n| : (it = n.next) {
-                        var scope = scopeData(n).*;
-                        const gop = try scope.getOrPut(key);
-                        if (gop.found_existing) {
-                            const val = try self.evaluate(nodes[node + 2].node, env);
-                            gop.value_ptr.* = val;
+                        if (scopeData(n).getPtr(key)) |ptr| {
+                            ptr.* = val;
                             break :blk val;
-                        } else continue;
+                        }
                     }
                     std.debug.print(
                         "Undefined variable '{s}'.\n[Line {d}]",
@@ -520,6 +520,28 @@ test evaluate {
         \\   sumTo(6);
         \\ }
         , .expected = .{ .number = 15 } },
+        .{ .source =
+        \\ fun counter() {
+        \\   var n = 0;
+        \\   fun next() {
+        \\     n = n + 1;
+        \\     return n;
+        \\   }
+        \\   return next;
+        \\ }
+        \\ var a = counter();
+        \\ var b = counter();
+        \\ a(); a(); b();
+        \\ a() * 10 + b()
+        , .expected = .{ .number = 32 } },
+        .{ .source =
+        \\ var x = 1;
+        \\ {
+        \\   var y = 2;
+        \\   { x = x + y; }
+        \\ }
+        \\ x
+        , .expected = .{ .number = 3 } },
     };
     for (cases) |case| {
         const actual = try helper(allocator, case.source);
