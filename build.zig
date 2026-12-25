@@ -56,4 +56,14 @@ pub fn build(b: *std.Build) void {
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
     test_step.dependOn(&run_unit_tests.step);
+
+    // compile.zig does not import main.zig, so its tests need their own artifact.
+    const main_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = b.resolveTargetQuery(.{}),
+        }),
+        .use_llvm = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(main_tests).step);
 }
