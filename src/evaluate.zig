@@ -100,7 +100,19 @@ fn timestamp() i64 {
 
 const ValueMap = std.StringHashMap(Value);
 const ValueMaps = std.SinglyLinkedList;
-const Scope = struct { node: ValueMaps.Node = .{}, data: ValueMap };
+const Scope = struct {
+    node: ValueMaps.Node = .{},
+    data: ValueMap,
+    /// A closure holds this scope, so it lives until the end of the run.
+    captured: bool = false,
+};
+
+/// Everything which may be shared between values and so cannot be freed when a single
+/// scope ends: concatenated strings, and scopes closed over by functions.
+const Pool = struct {
+    strings: std.ArrayList([]u8) = .empty,
+    scopes: std.ArrayList(*Scope) = .empty,
+};
 
 fn scopeData(node: *ValueMaps.Node) *ValueMap {
     const scope: *Scope = @fieldParentPtr("node", node);
@@ -114,6 +126,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
         tokens: []const Token,
         nodes: []const parse.Node,
         writer: WriterType,
+        pool: *Pool,
 
         const Self = @This();
 
@@ -123,8 +136,10 @@ pub fn Evaluator(comptime WriterType: anytype) type {
             tokens: []const Token,
             nodes: []const parse.Node,
             writer: WriterType,
+            pool: *Pool,
         ) Self {
             return .{
+                .pool = pool,
                 .allocator = allocator,
                 .source = source,
                 .tokens = tokens,
@@ -153,33 +168,23 @@ pub fn Evaluator(comptime WriterType: anytype) type {
             return false;
         }
 
+        /// Frees a scope unless a closure holds it, in which case the pool does at the end.
         pub fn destroyScope(self: Self, node: *ValueMaps.Node) void {
-            var scope = scopeData(node).*;
-            if (if (scope.fetchRemove("")) |kv| switch (kv.value) {
-                .function => |f| f.first == node,
-                else => false,
-            } else false) return;
-            var it = scope.valueIterator();
-            // Multiple functions might have closed over the same scope so we must be careful
-            // to only destroy them once.  Naive implementation keeps track of them in a list.
-            var scopes = ValueMaps{};
-            while (it.next()) |val| {
-                switch (val.*) {
-                    .string => |s| {
-                        const a = @intFromPtr(self.source.ptr);
-                        const b = @intFromPtr(s.ptr);
-                        if (!(a < b and b < a + self.source.len)) self.allocator.free(s);
-                    },
-                    .function => |f| {
-                        if (!(f.first == node or exists(scopes, f.first)))
-                            scopes.prepend(f.first);
-                    },
-                    else => {},
-                }
+            const scope: *Scope = @fieldParentPtr("node", node);
+            if (scope.captured) return;
+            scope.data.deinit();
+            self.allocator.destroy(scope);
+        }
+
+        /// A function keeps its defining scope, and through it every enclosing one, alive.
+        fn capture(self: Self, first: *ValueMaps.Node) !void {
+            var it: ?*ValueMaps.Node = first;
+            while (it) |node| : (it = node.next) {
+                const scope: *Scope = @fieldParentPtr("node", node);
+                if (scope.captured) break; // its ancestors were captured along with it
+                try self.pool.scopes.append(self.allocator, scope);
+                scope.captured = true;
             }
-            while (scopes.popFirst()) |n| self.destroyScope(n);
-            scope.clearAndFree();
-            self.allocator.destroy(@as(*Scope, @fieldParentPtr("node", node)));
         }
 
         pub fn evaluate(self: Self, node: usize, env: *ValueMaps) EvaluationError!Value {
@@ -211,6 +216,8 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                     .string => |lhs| switch (try self.evaluate(nodes[node + 2].node, env)) {
                         .string => |rhs| blk: {
                             const str = try self.allocator.alloc(u8, lhs.len + rhs.len);
+                            errdefer self.allocator.free(str);
+                            try self.pool.strings.append(self.allocator, str);
                             @memcpy(str[0..lhs.len], lhs);
                             @memcpy(str[lhs.len..], rhs);
                             break :blk .{ .string = str };
@@ -442,6 +449,7 @@ pub fn Evaluator(comptime WriterType: anytype) type {
                 },
                 .FUN => .{ .nil = {
                     const first = env.first.?;
+                    try self.capture(first);
                     const index = node + 1;
                     const count = nodes[node].head.count;
                     try scopeData(first).put(
@@ -474,17 +482,42 @@ pub fn evaluate(allocator: Allocator, source: []const u8, writer: anytype) !Valu
     const root = state.node.node;
     std.debug.assert(root + 1 + nodes.items[root].head.count == nodes.items.len);
 
+    var pool: Pool = .{};
+    defer {
+        for (pool.strings.items) |str| allocator.free(str);
+        pool.strings.deinit(allocator);
+        for (pool.scopes.items) |scope| {
+            scope.data.deinit();
+            allocator.destroy(scope);
+        }
+        pool.scopes.deinit(allocator);
+    }
+
     const evaluator = Evaluator(@TypeOf(writer)).init(
         allocator,
         source,
         tokens,
         nodes.items,
         writer,
+        &pool,
     );
     var env = try evaluator.createEnv();
     defer evaluator.destroyScope(env.first.?);
 
-    return evaluator.evaluate(state.node.node, &env);
+    const result = try evaluator.evaluate(state.node.node, &env);
+    // The pool is released on return, so hand back a string the caller owns.
+    return switch (result) {
+        .string => |str| .{ .string = try allocator.dupe(u8, str) },
+        else => result,
+    };
+}
+
+/// Releases a string returned by `evaluate`.
+pub fn freeResult(allocator: Allocator, value: Value) void {
+    switch (value) {
+        .string => |str| allocator.free(str),
+        else => {},
+    }
 }
 
 fn helper(allocator: Allocator, source: []const u8) !Value {
@@ -552,9 +585,20 @@ test evaluate {
         \\ fun f() { var a = 2; { var a = 3; } return a; }
         \\ f() * 10 + a
         , .expected = .{ .number = 21 } },
+        // the testing allocator reports anything below which is not released
+        .{ .source =
+        \\ var s = "";
+        \\ for (var i = 0; i < 5; i = i + 1) { s = s + "a"; }
+        \\ s == "aaaaa"
+        , .expected = .{ .bool = true } },
+        .{ .source =
+        \\ fun outer() { var n = 1; fun mid() { fun inner() { return n; } return inner; } return mid; }
+        \\ outer()()()
+        , .expected = .{ .number = 1 } },
     };
     for (cases) |case| {
         const actual = try helper(allocator, case.source);
+        defer freeResult(allocator, actual);
         try testing.expect(std.meta.eql(case.expected, actual));
     }
 }

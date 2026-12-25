@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 const evaluate = @import("evaluate.zig").evaluate;
+const freeResult = @import("evaluate.zig").freeResult;
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
@@ -31,6 +32,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (file_contents.len == 0) return status;
 
     if (evaluate(allocator, file_contents, stdout)) |value| {
+        defer freeResult(allocator, value);
         try stdout.print("{f}", .{value});
     } else |err| {
         status = 70;
